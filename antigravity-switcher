@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""antigravity-switcher: switch Google Antigravity accounts and show quota left.
+
+Antigravity's backend (`agy`) keeps the signed-in Google login in the macOS
+Keychain (service "gemini", account "antigravity"). Switching saves that item
+for the current account into this tool's own Keychain item, writes the target
+account's login back, restarts the backend and reopens the app.
+
+Conversations live in ~/.gemini/antigravity for every account, so they carry
+over by themselves. Quotas are read from the running backend for the signed-in
+account and cached, so other accounts show their last-known numbers.
+"""
+
+import argparse
+import base64
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+LOGIN_SERVICE = "gemini"
+LOGIN_ACCOUNT = "antigravity"
+PROFILE_SERVICE = "antigravity-switcher"
+GO_KEYRING_PREFIX = "go-keyring-base64:"
+
+GEMINI_HOME = Path.home() / ".gemini"
+HUB_FILES = GEMINI_HOME / "antigravity/daemon"
+AGY_BINARY = GEMINI_HOME / "bin/agy"
+APPS = {  # bundle id -> display name; whichever were open are reopened after a switch
+    "com.google.antigravity": "Antigravity",
+    "com.google.antigravity-ide": "Antigravity IDE",
+}
+DEFAULT_APP = "com.google.antigravity"
+
+STATE_DIR = Path.home() / ".antigravity-switcher"
+ACCOUNTS_FILE = STATE_DIR / "accounts.json"
+LOG_FILE = STATE_DIR / "switch.log"
+QUIT_TIMEOUT_SECONDS = 30
+HUB_TIMEOUT_SECONDS = 10
+FIVE_HOUR_WINDOW_SECONDS = 5 * 3600 + 15 * 60
+
+
+# ---------------------------------------------------------------------------
+# Keychain
+# ---------------------------------------------------------------------------
+
+def keychain_read(service, account):
+    result = subprocess.run(["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                            capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def keychain_write(service, account, secret):
+    # `security -i` reads the command from stdin, so the secret never appears in the process list.
+    command = f"add-generic-password -U -s {service} -a {account} -w {secret}\n"
+    result = subprocess.run(["security", "-i"], input=command, capture_output=True, text=True)
+    if result.returncode != 0 or result.stderr.strip():
+        sys.exit(f"Could not write Keychain item {service}/{account}: {result.stderr.strip()}")
+
+
+def keychain_delete(service, account):
+    subprocess.run(["security", "delete-generic-password", "-s", service, "-a", account], capture_output=True)
+
+
+def login_email(login_secret):
+    if not login_secret or not login_secret.startswith(GO_KEYRING_PREFIX):
+        return None
+    payload = json.loads(base64.b64decode(login_secret[len(GO_KEYRING_PREFIX):]))
+    return payload.get("id_token_email")
+
+
+def current_login():
+    secret = keychain_read(LOGIN_SERVICE, LOGIN_ACCOUNT)
+    return secret, login_email(secret)
+
+
+# ---------------------------------------------------------------------------
+# Saved accounts (labels and cached quotas; secrets stay in the Keychain)
+# ---------------------------------------------------------------------------
+
+def load_accounts():
+    if not ACCOUNTS_FILE.exists():
+        return {}
+    return json.loads(ACCOUNTS_FILE.read_text())
+
+
+def save_accounts(accounts):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = ACCOUNTS_FILE.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(accounts, indent=1))
+    os.replace(temp_path, ACCOUNTS_FILE)
+
+
+def save_current_account(label=None):
+    secret, email = current_login()
+    if email is None:
+        return None
+    keychain_write(PROFILE_SERVICE, email, secret)
+    accounts = load_accounts()
+    entry = accounts.setdefault(email, {})
+    entry["label"] = label or entry.get("label") or email
+    entry["savedAt"] = time.time()
+    save_accounts(accounts)
+    return email
+
+
+def resolve_account(name):
+    accounts = load_accounts()
+    matches = [email for email, entry in accounts.items()
+               if email.lower() == name.lower() or entry.get("label", "").lower() == name.lower()]
+    if len(matches) != 1:
+        sys.exit(f"No single saved account matches {name!r}. See `antigravity-switcher accounts`.")
+    return matches[0]
+
+
+def log(message):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
+    with LOG_FILE.open("a") as log_file:
+        log_file.write(line + "\n")
+    print(line)
+
+
+# ---------------------------------------------------------------------------
+# Apps and backend
+# ---------------------------------------------------------------------------
+
+def app_is_running(bundle_id):
+    result = subprocess.run(["osascript", "-e", f'application id "{bundle_id}" is running'],
+                            capture_output=True, text=True, check=True)
+    return result.stdout.strip() == "true"
+
+
+def quit_apps():
+    """Quit every running Antigravity app; return the ones that were open."""
+    running = [bundle_id for bundle_id in APPS if app_is_running(bundle_id)]
+    for bundle_id in running:
+        subprocess.run(["osascript", "-e", f'quit app id "{bundle_id}"'], check=True)
+    deadline = time.time() + QUIT_TIMEOUT_SECONDS
+    while any(app_is_running(bundle_id) for bundle_id in running):
+        if time.time() > deadline:
+            sys.exit("Antigravity did not quit (a dialog may be open). Nothing was switched.")
+        time.sleep(0.5)
+    return running
+
+
+def hub_descriptors():
+    """Running backend hubs, newest first, from ~/.gemini/antigravity/daemon/hub_*.json."""
+    hubs = []
+    for path in sorted(glob.glob(str(HUB_FILES / "hub_*.json")), key=os.path.getmtime, reverse=True):
+        hub = json.loads(Path(path).read_text())
+        if is_agy_hub_process(hub.get("pid")):
+            hubs.append(hub)
+    return hubs
+
+
+def is_agy_hub_process(pid):
+    if not pid:
+        return False
+    result = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    command = result.stdout.strip()
+    return command.startswith(str(AGY_BINARY)) and "--hub" in command
+
+
+def stop_backend():
+    """The backend keeps the token in memory, so it must restart to pick up a switch."""
+    for hub in hub_descriptors():
+        os.kill(hub["pid"], signal.SIGTERM)
+    deadline = time.time() + QUIT_TIMEOUT_SECONDS
+    while hub_descriptors():
+        if time.time() > deadline:
+            sys.exit("The Antigravity backend (agy) did not stop. The new login is saved; restart your Mac to apply it.")
+        time.sleep(0.5)
+
+
+def launch_apps(bundle_ids):
+    for bundle_id in bundle_ids or [DEFAULT_APP]:
+        subprocess.run(["open", "-b", bundle_id], check=True)
+
+
+# ---------------------------------------------------------------------------
+# Quotas
+# ---------------------------------------------------------------------------
+
+def fetch_user_status():
+    hubs = hub_descriptors()
+    if not hubs:
+        return None
+    hub = hubs[0]
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{hub['httpPort']}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+        data=b"{}",
+        headers={"Content-Type": "application/json", "X-Codeium-Csrf-Token": hub["csrfToken"]},
+    )
+    with urllib.request.urlopen(request, timeout=HUB_TIMEOUT_SECONDS) as response:
+        return json.loads(response.read())["userStatus"]
+
+
+def parse_reset(reset_time):
+    return datetime.fromisoformat(reset_time.replace("Z", "+00:00")).timestamp() if reset_time else None
+
+
+def quota_groups(user_status):
+    """Collapse per-model quotas into groups that share one pool (same fraction and reset)."""
+    pools = {}
+    for config in (user_status.get("cascadeModelConfigData") or {}).get("clientModelConfigs", []):
+        quota = config.get("quotaInfo")
+        if not quota:
+            continue
+        fraction = float(quota.get("remainingFraction", 0))
+        resets_at = parse_reset(quota.get("resetTime"))
+        family = config.get("label", "Model").split(" ")[0]
+        pool = pools.setdefault((round(fraction, 6), resets_at), {"families": [], "leftPct": fraction * 100, "resetsAt": resets_at})
+        if family not in pool["families"]:
+            pool["families"].append(family)
+    return [
+        {"name": " · ".join(pool["families"]), "leftPct": pool["leftPct"], "resetsAt": pool["resetsAt"]}
+        for pool in sorted(pools.values(), key=lambda pool: pool["leftPct"])
+    ]
+
+
+def refresh_active_quota():
+    _, email = current_login()
+    if email is None:
+        return
+    user_status = fetch_user_status()
+    if user_status is None or user_status.get("email") != email:
+        return  # backend not running, or still on the previous account
+    accounts = load_accounts()
+    entry = accounts.setdefault(email, {"label": email})
+    entry["plan"] = (user_status.get("userTier") or {}).get("name")
+    entry["quotas"] = quota_groups(user_status)
+    entry["quotasFetchedAt"] = time.time()
+    save_accounts(accounts)
+
+
+def window_kind(resets_at, fetched_at):
+    if resets_at is None or fetched_at is None:
+        return None
+    return "5-hour" if resets_at - fetched_at <= FIVE_HOUR_WINDOW_SECONDS else "weekly"
+
+
+def current_quotas(entry):
+    """Cached quotas with any window whose reset time has passed shown as full again."""
+    now = time.time()
+    fetched_at = entry.get("quotasFetchedAt")
+    result = []
+    for group in entry.get("quotas", []):
+        has_reset = group["resetsAt"] is not None and group["resetsAt"] <= now
+        result.append({
+            **group,
+            "leftPct": 100.0 if has_reset else group["leftPct"],
+            "window": window_kind(group["resetsAt"], fetched_at),
+            "hasReset": has_reset,
+        })
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def command_accounts(args):
+    _, active = current_login()
+    if active and active not in load_accounts():
+        save_current_account()
+    if args.refresh:
+        try:
+            refresh_active_quota()
+        except OSError as error:
+            log(f"quota refresh failed: {error}")
+
+    accounts = load_accounts()
+    summary = {
+        "activeEmail": active,
+        "backendRunning": bool(hub_descriptors()),
+        "accounts": [
+            {
+                "email": email,
+                "label": entry.get("label", email),
+                "active": email == active,
+                "plan": entry.get("plan"),
+                "quotas": current_quotas(entry),
+                "quotasFetchedAt": entry.get("quotasFetchedAt"),
+            }
+            for email, entry in sorted(accounts.items())
+        ],
+    }
+    if args.json:
+        print(json.dumps(summary))
+        return
+    for account in summary["accounts"]:
+        print(f"{'*' if account['active'] else ' '} {account['label']} {account['plan'] or ''}")
+        for group in account["quotas"]:
+            window = f" ({group['window']})" if group["window"] else ""
+            print(f"    {group['name']}: {group['leftPct']:.0f}% left{window}")
+    if not active:
+        print("  (Antigravity is signed out)")
+
+
+def command_save(args):
+    email = save_current_account(args.label)
+    if email is None:
+        sys.exit("Antigravity is signed out; sign in first.")
+    print(f"Saved {email}")
+
+
+def command_use(args):
+    target = resolve_account(args.account)
+    _, active = current_login()
+    if target == active:
+        print("Already signed in to that account.")
+        return
+    target_secret = keychain_read(PROFILE_SERVICE, target)
+    if target_secret is None:
+        sys.exit(f"The saved login for {target} is missing from the Keychain; sign in to it again.")
+
+    reopen = quit_apps()
+    if active:
+        save_current_account()  # keep the latest login of the account we leave
+    stop_backend()
+    keychain_write(LOGIN_SERVICE, LOGIN_ACCOUNT, target_secret)
+    launch_apps(reopen)
+    log(f"switched Antigravity to {target}")
+
+
+def command_add_account(_args):
+    reopen = quit_apps()
+    _, active = current_login()
+    if active and save_current_account() is None:
+        sys.exit("Could not save the current login; not signing out.")
+    stop_backend()
+    keychain_delete(LOGIN_SERVICE, LOGIN_ACCOUNT)
+    launch_apps(reopen)
+    log("Antigravity signed out locally; sign in with the new account and it will be saved automatically")
+
+
+def command_rename(args):
+    email = resolve_account(args.account)
+    accounts = load_accounts()
+    accounts[email]["label"] = args.label
+    save_accounts(accounts)
+    print(f"Renamed {email} to {args.label}")
+
+
+def command_forget(args):
+    email = resolve_account(args.account)
+    keychain_delete(PROFILE_SERVICE, email)
+    accounts = load_accounts()
+    del accounts[email]
+    save_accounts(accounts)
+    print(f"Forgot saved login for {email}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="antigravity-switcher", description=__doc__.splitlines()[0])
+    subcommands = parser.add_subparsers(dest="command", required=True)
+
+    accounts = subcommands.add_parser("accounts", help="saved accounts and quota left")
+    accounts.add_argument("--json", action="store_true")
+    accounts.add_argument("--refresh", action="store_true", help="read fresh quotas from the running backend")
+    accounts.set_defaults(handler=command_accounts)
+
+    use = subcommands.add_parser("use", help="switch to a saved account (restarts Antigravity)")
+    use.add_argument("account", help="email or label")
+    use.set_defaults(handler=command_use)
+
+    save = subcommands.add_parser("save", help="save the signed-in account")
+    save.add_argument("--label")
+    save.set_defaults(handler=command_save)
+
+    subcommands.add_parser("add-account", help="sign out locally (old login kept) to sign in to another account"
+                           ).set_defaults(handler=command_add_account)
+
+    rename = subcommands.add_parser("rename", help="rename a saved account")
+    rename.add_argument("account")
+    rename.add_argument("label")
+    rename.set_defaults(handler=command_rename)
+
+    forget = subcommands.add_parser("forget", help="delete a saved login")
+    forget.add_argument("account")
+    forget.set_defaults(handler=command_forget)
+
+    args = parser.parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()
