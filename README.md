@@ -10,19 +10,31 @@ A small macOS menu bar app (plus a CLI) for people who use **Google Antigravity*
 
 ## Install
 
-Requires macOS 13+ with the Xcode Command Line Tools (`xcode-select --install`) and Antigravity.
+Requires macOS 13+ and the Xcode Command Line Tools (`xcode-select --install`), which provide `python3`.
+
+### Download the app
+
+1. Download `Antigravity-Switcher-<version>.zip` from the [latest release](https://github.com/alisabry22/antigravity-switcher/releases/latest), unzip it, and move **Antigravity Switcher.app** to `/Applications`.
+2. The app isn't notarized by Apple. The first time you open it, macOS will block it: go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run:
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Antigravity Switcher.app"
+   ```
+3. Look for the atom icon in the menu bar. Turn on **Start at Login** from its menu.
+
+### Build from source
 
 ```bash
-git clone <this repo> && cd antigravity-switcher
+git clone https://github.com/alisabry22/antigravity-switcher && cd antigravity-switcher
 ./install.sh
 ```
 
-This builds `~/Applications/Antigravity Switcher.app`, starts it at login, and links the CLI to `~/.local/bin/antigravity-switcher`. Look for the atom icon in the menu bar.
+This builds a universal app into `~/Applications`, starts it at login and links the CLI to `~/.local/bin`. `./build-app.sh` only builds `build/Antigravity Switcher.app` and a release zip.
 
 ## Using it
 
 | Menu item | What it does |
 |---|---|
+| Menu bar gauge | The icon has two mini bars showing the signed-in account's quota left (its two lowest model pools). They're green when plenty is left, orange when it's getting low and red when it's nearly out. |
 | Account list | Click an account to switch. Antigravity quits and reopens signed in to it. |
 | Quota lines | Quota left per model pool, the window (5-hour or weekly) and the reset time. Other accounts show their last-known numbers, and a pool whose reset time has passed shows as full. |
 | Refresh Quotas | Read fresh numbers now. They also refresh every 2 minutes. |

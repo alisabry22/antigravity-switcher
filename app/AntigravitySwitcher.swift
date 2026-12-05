@@ -72,11 +72,12 @@ final class MenuController: NSObject, NSMenuDelegate {
     private var summary: Result<AccountsSummary, Error>?
     private var refreshTimer: Timer?
     private static let refreshSeconds: TimeInterval = 120
+    private static let symbolName = "atom"
+    private let loginItem = LoginItem(label: "com.antigravity-switcher.app")
 
     override init() {
         super.init()
-        statusItem.button?.image = NSImage(systemSymbolName: "atom", accessibilityDescription: "Antigravity Switcher")
-        statusItem.button?.imagePosition = .imageLeading
+        updateStatusGauge()
         menu.delegate = self
         statusItem.menu = menu
         refresh()
@@ -90,22 +91,20 @@ final class MenuController: NSObject, NSMenuDelegate {
             let fresh = SwitcherScript.loadSummary(refresh: true)
             DispatchQueue.main.async {
                 self.summary = fresh
-                self.updateStatusTitle()
+                self.updateStatusGauge()
             }
         }
     }
 
-    /// Shows the signed-in account's lowest quota pools next to the menu bar icon.
-    private func updateStatusTitle() {
-        guard case .success(let summary) = summary,
-              let active = summary.accounts.first(where: { $0.active }), !active.quotas.isEmpty
-        else {
-            statusItem.button?.title = ""
-            return
+    /// Menu bar icon plus mini bars for the signed-in account's two lowest quota pools.
+    private func updateStatusGauge() {
+        var leftFractions: [Double] = []
+        if case .success(let summary) = summary, let active = summary.accounts.first(where: { $0.active }) {
+            leftFractions = active.quotas.map { $0.leftPct / 100 }
         }
-        statusItem.button?.title = " " + active.quotas.prefix(2)
-            .map { "\($0.name.prefix(1)) \(Int($0.leftPct.rounded()))%" }
-            .joined(separator: " · ")
+        statusItem.button?.image = StatusGauge.image(
+            symbolName: Self.symbolName, accessibilityDescription: "Antigravity Switcher", leftFractions: leftFractions
+        )
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -154,6 +153,9 @@ final class MenuController: NSObject, NSMenuDelegate {
             menu.addItem(rename)
         }
         menu.addItem(actionItem("Open Log", #selector(openLog)))
+        let startAtLogin = actionItem("Start at Login", #selector(toggleStartAtLogin(_:)))
+        startAtLogin.state = loginItem.isEnabled ? .on : .off
+        menu.addItem(startAtLogin)
     }
 
     private func addQuotaLines(for account: AccountsSummary.Account) {
@@ -162,14 +164,14 @@ final class MenuController: NSObject, NSMenuDelegate {
             return
         }
         for quota in account.quotas {
-            var text = "\(quota.name): \(Int(quota.leftPct.rounded()))% left"
-            if let window = quota.window { text += " (\(window))" }
+            var detail = "\(Int(quota.leftPct.rounded()))% left"
             if quota.hasReset {
-                text += ", reset since last check"
+                detail += " · reset since last check"
             } else if let resetsAt = quota.resetsAt {
-                text += ", resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
+                detail += " · resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
             }
-            menu.addItem(indentedItem(text))
+            let title = quota.window.map { "\(quota.name) (\($0))" } ?? quota.name
+            menu.addItem(QuotaBarView.menuItem(title: title, leftFraction: quota.leftPct / 100, detail: detail))
         }
         if !account.active, let fetchedAt = account.quotasFetchedAt {
             let age = RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: fetchedAt), relativeTo: Date())
@@ -221,6 +223,14 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     @objc private func refreshNow() {
         refresh()
+    }
+
+    @objc private func toggleStartAtLogin(_ sender: NSMenuItem) {
+        do {
+            try loginItem.setEnabled(sender.state != .on)
+        } catch {
+            showAlert(title: "Could not change Start at Login", message: error.localizedDescription)
+        }
     }
 
     @objc private func openLog() {
@@ -288,8 +298,3 @@ final class MenuController: NSObject, NSMenuDelegate {
         return item
     }
 }
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let controller = MenuController()
-app.run()
