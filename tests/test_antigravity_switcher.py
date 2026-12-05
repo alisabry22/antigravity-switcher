@@ -126,16 +126,16 @@ class QuotaTests(SandboxTestCase):
     def status(self, configs, email="a@x.com"):
         return {"email": email, "userTier": {"name": "Pro"}, "cascadeModelConfigData": {"clientModelConfigs": configs}}
 
-    def test_groups_models_sharing_a_pool_and_treats_missing_fraction_as_zero(self):
+    def test_one_row_per_family_using_lowest_model_and_missing_fraction_as_zero(self):
         groups = self.ag.quota_groups(self.status([
             {"label": "Gemini 4 (High)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-12-08T13:44:40Z"}},
-            {"label": "Gemini 4 (Low)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-12-08T13:44:40Z"}},
-            {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-12-08T13:44:40Z"}},
+            {"label": "Gemini 4 (Low)", "quotaInfo": {"remainingFraction": 0.6, "resetTime": "2026-12-06T13:44:40Z"}},
+            {"label": "Orchestrator (Neon)", "quotaInfo": {"remainingFraction": 0.5, "resetTime": "2026-12-08T13:44:40Z"}},
             {"label": "Claude Opus", "quotaInfo": {"resetTime": "2026-12-05T22:33:28Z"}},
             {"label": "No quota model"},
         ]))
-        self.assertEqual([(g["name"], round(g["leftPct"])) for g in groups],
-                         [("Claude", 0), ("Gemini · Orchestrator", 25)])
+        self.assertEqual([(g["name"], round(g["leftPct"]), g["resetsAt"]) for g in groups],
+                         [("Gemini", 25, 1796737480.0), ("Claude", 0, self.ag.parse_reset("2026-12-05T22:33:28Z"))])
 
     def test_parse_reset_formats(self):
         self.assertAlmostEqual(self.ag.parse_reset("2026-12-08T13:44:40Z"), 1796737480.0)
@@ -143,19 +143,15 @@ class QuotaTests(SandboxTestCase):
         self.assertIsNone(self.ag.parse_reset("not a date"))
         self.assertIsNone(self.ag.parse_reset(None))
 
-    def test_weekly_window_is_sticky(self):
-        now = time.time()
-        weekly = {"label": "Gemini", "quotaInfo": {"remainingFraction": 0.5,
-                  "resetTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3 * 86400))}}
-        near_reset = {"label": "Gemini", "quotaInfo": {"remainingFraction": 0.1,
-                      "resetTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600))}}
-        hub = [{"pid": 1, "httpPort": 1, "csrfToken": "t"}]
-        for status in (self.status([weekly]), self.status([near_reset])):
-            with mock.patch.object(self.ag, "current_login", return_value=(fake_login("a@x.com"), "a@x.com")), \
-                    mock.patch.object(self.ag, "hub_descriptors", return_value=hub), \
-                    mock.patch.object(self.ag, "fetch_user_status", return_value=status):
-                self.ag.refresh_active_quota()
-        self.assertEqual(self.ag.load_accounts()["a@x.com"]["quotas"][0]["window"], "weekly")
+    def test_refresh_stores_families_for_the_signed_in_account(self):
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        status = self.status([{"label": "Gemini", "quotaInfo": {"remainingFraction": 0.1, "resetTime": reset}}])
+        with mock.patch.object(self.ag, "current_login", return_value=(fake_login("a@x.com"), "a@x.com")), \
+                mock.patch.object(self.ag, "fetch_user_status", return_value=status):
+            self.ag.refresh_active_quota()
+        stored = self.ag.load_accounts()["a@x.com"]
+        self.assertEqual(stored["plan"], "Pro")
+        self.assertEqual([(q["name"], round(q["leftPct"])) for q in stored["quotas"]], [("Gemini", 10)])
 
     def test_quota_from_a_different_account_is_not_stored(self):
         with mock.patch.object(self.ag, "current_login", return_value=(fake_login("a@x.com"), "a@x.com")), \
@@ -165,11 +161,20 @@ class QuotaTests(SandboxTestCase):
 
     def test_passed_reset_shows_full(self):
         entry = {"quotasFetchedAt": time.time() - 7200, "quotas": [
-            {"name": "Claude", "leftPct": 0.0, "resetsAt": time.time() - 60, "window": "5-hour"},
-            {"name": "Gemini", "leftPct": 40.0, "resetsAt": time.time() + 86400, "window": "weekly"},
+            {"name": "Claude", "leftPct": 0.0, "resetsAt": time.time() - 60},
+            {"name": "Gemini", "leftPct": 40.0, "resetsAt": time.time() + 86400},
         ]}
         quotas = self.ag.current_quotas(entry)
         self.assertEqual([(q["leftPct"], q["hasReset"]) for q in quotas], [(100.0, True), (40.0, False)])
+
+    def test_old_merged_pool_names_fold_into_families(self):
+        entry = {"quotas": [
+            {"name": "Gemini · Orchestrator", "leftPct": 5.0, "resetsAt": time.time() + 86400, "window": "weekly"},
+            {"name": "Orchestrator", "leftPct": 50.0, "resetsAt": time.time() + 86400},
+            {"name": "Claude", "leftPct": 100.0, "resetsAt": None},
+        ]}
+        self.assertEqual([(q["name"], q["leftPct"]) for q in self.ag.current_quotas(entry)],
+                         [("Gemini", 5.0), ("Claude", 100.0)])
 
 
 if __name__ == "__main__":

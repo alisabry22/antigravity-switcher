@@ -46,7 +46,6 @@ ACCOUNTS_FILE = STATE_DIR / "accounts.json"
 LOG_FILE = STATE_DIR / "switch.log"
 QUIT_TIMEOUT_SECONDS = 30
 HUB_TIMEOUT_SECONDS = 10
-FIVE_HOUR_WINDOW_SECONDS = 5 * 3600 + 15 * 60
 LOCK_FILE = STATE_DIR / "lock"
 LOCK_TIMEOUT_SECONDS = 90
 # Values passed to `security -i` must not contain spaces or quotes, which would break its parsing.
@@ -269,23 +268,33 @@ def parse_reset(reset_time):
         return None
 
 
+# Model labels whose quota counts against another family's pool.
+FAMILY_ALIASES = {"Orchestrator": "Gemini"}
+
+
+def model_family(label):
+    first_word = (label or "Model").split(" ")[0]
+    return FAMILY_ALIASES.get(first_word, first_word)
+
+
 def quota_groups(user_status):
-    """Collapse per-model quotas into groups that share one pool (same fraction and reset)."""
-    pools = {}
+    """One quota per model family (Gemini, Claude, ...), in the order Antigravity lists them.
+
+    Antigravity reports a single window per model, so a family shows its lowest model
+    and that model's reset time. A model with no remainingFraction has none left.
+    """
+    families = {}
     for config in (user_status.get("cascadeModelConfigData") or {}).get("clientModelConfigs", []):
         quota = config.get("quotaInfo")
         if not quota:
             continue
-        fraction = float(quota.get("remainingFraction", 0))
+        left_pct = float(quota.get("remainingFraction", 0)) * 100
         resets_at = parse_reset(quota.get("resetTime"))
-        family = config.get("label", "Model").split(" ")[0]
-        pool = pools.setdefault((round(fraction, 6), resets_at), {"families": [], "leftPct": fraction * 100, "resetsAt": resets_at})
-        if family not in pool["families"]:
-            pool["families"].append(family)
-    return [
-        {"name": " · ".join(pool["families"]), "leftPct": pool["leftPct"], "resetsAt": pool["resetsAt"]}
-        for pool in sorted(pools.values(), key=lambda pool: pool["leftPct"])
-    ]
+        family = model_family(config.get("label"))
+        current = families.get(family)
+        if current is None or left_pct < current["leftPct"]:
+            families[family] = {"name": family, "leftPct": left_pct, "resetsAt": resets_at}
+    return list(families.values())
 
 
 def refresh_active_quota():
@@ -298,38 +307,39 @@ def refresh_active_quota():
     fetched_at = time.time()
     accounts = load_accounts()
     entry = accounts.setdefault(email, {"label": email})
-    # Once a pool has been seen as weekly it stays weekly, even when read close to its reset.
-    known_weekly = {group["name"] for group in entry.get("quotas", []) if group.get("window") == "weekly"}
-    groups = quota_groups(user_status)
-    for group in groups:
-        kind = window_kind(group["resetsAt"], fetched_at)
-        group["window"] = "weekly" if group["name"] in known_weekly else kind
     entry["plan"] = (user_status.get("userTier") or {}).get("name")
-    entry["quotas"] = groups
+    entry["quotas"] = quota_groups(user_status)
     entry["quotasFetchedAt"] = fetched_at
     save_accounts(accounts)
 
 
-def window_kind(resets_at, fetched_at):
-    if resets_at is None or fetched_at is None:
-        return None
-    return "5-hour" if resets_at - fetched_at <= FIVE_HOUR_WINDOW_SECONDS else "weekly"
+def reset_summary(group):
+    if group["hasReset"] or group["leftPct"] >= 99.5:
+        return "full"
+    text = f"{group['leftPct']:.0f}% left"
+    if group.get("resetsAt"):
+        text += time.strftime(" (resets %a %H:%M)", time.localtime(group["resetsAt"]))
+    return text
 
 
 def current_quotas(entry):
     """Cached quotas with any window whose reset time has passed shown as full again."""
     now = time.time()
-    fetched_at = entry.get("quotasFetchedAt")
-    result = []
+    families = {}
     for group in entry.get("quotas", []):
+        # Readings saved before 1.2 named merged pools like "Gemini · Orchestrator".
+        family = model_family(group["name"].split(" · ")[0])
         has_reset = group.get("resetsAt") is not None and group["resetsAt"] <= now
-        result.append({
-            **group,
+        quota = {
+            "name": family,
             "leftPct": 100.0 if has_reset else group["leftPct"],
-            "window": group.get("window") or window_kind(group.get("resetsAt"), fetched_at),
+            "resetsAt": group.get("resetsAt"),
             "hasReset": has_reset,
-        })
-    return result
+        }
+        current = families.get(family)
+        if current is None or quota["leftPct"] < current["leftPct"]:
+            families[family] = quota
+    return list(families.values())
 
 
 # ---------------------------------------------------------------------------
@@ -370,8 +380,7 @@ def command_accounts(args):
     for account in summary["accounts"]:
         print(f"{'*' if account['active'] else ' '} {account['label']} {account['plan'] or ''}")
         for group in account["quotas"]:
-            window = f" ({group['window']})" if group["window"] else ""
-            print(f"    {group['name']}: {group['leftPct']:.0f}% left{window}")
+            print(f"    {group['name']}: {reset_summary(group)}")
     if not active:
         print("  (Antigravity is signed out)")
 

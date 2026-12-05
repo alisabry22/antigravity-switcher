@@ -3,7 +3,7 @@
 A small macOS menu bar app (plus a CLI) for people who use **Google Antigravity** with more than one Google account:
 
 - **Switch accounts in one click.** No signing out and back in, and the login you leave stays valid.
-- **See how much quota each account has left**, per model pool (for example "Gemini · Orchestrator" and "Claude"). It shows whether each pool is a 5-hour or weekly window and when it resets. The menu bar shows the signed-in account's numbers.
+- **See how much quota each account has left**, per model family (Gemini and Claude), with a countdown to the next reset. The menu bar shows the signed-in account's numbers.
 - Conversations live in `~/.gemini/antigravity/` for every account, so they carry over after a switch.
 
 > Unofficial community tool, not affiliated with or supported by Google. It relies on how Antigravity stores its login today, which is undocumented and may change with any update.
@@ -34,9 +34,9 @@ This builds a universal app into `~/Applications`, starts it at login and links 
 
 | Menu item | What it does |
 |---|---|
-| Menu bar gauge | The icon has two mini bars showing the signed-in account's quota left (its two lowest model pools). They're green when plenty is left, orange when it's getting low and red when it's nearly out. |
+| Menu bar gauge | The icon has two mini bars showing the signed-in account's quota left (top: Gemini, bottom: Claude). They're green when plenty is left, orange when it's getting low and red when it's nearly out. |
 | Account list | Click an account to switch. Antigravity quits and reopens signed in to it. |
-| Quota lines | Quota left per model pool, the window (5-hour or weekly) and the reset time. Other accounts show their last-known numbers, and a pool whose reset time has passed shows as full. |
+| Quota bars | Quota left per model family and when it resets. Other accounts show their last-known numbers, and a quota whose reset time has passed shows as full. |
 | Refresh Quotas | Read fresh numbers now. They also refresh every 2 minutes. |
 | Add Another Account… | Saves the current login, then reopens Antigravity signed out so you can sign in with another account. |
 | Rename… | Give the signed-in account a friendly name. |
@@ -59,7 +59,7 @@ antigravity-switcher forget <acct>          # delete a saved login
   4. Writes the target account's login into the `gemini` item.
   5. Reopens whichever apps were open.
 - **Quotas.** These come from the running backend's local status endpoint (the port and CSRF token listed in `~/.gemini/antigravity/daemon/hub_*.json`), so they're only fresh for the signed-in account. Each account's last reading is cached in `~/.antigravity-switcher/accounts.json`.
-- **Window type.** "5-hour" or "weekly" is worked out from how far away the reset time was when the quota was read.
+- **One window per family.** Antigravity reports a single quota and reset time per model (no separate 5-hour and weekly numbers). Each family shows its lowest model; Orchestrator models count as Gemini.
 
 ## Safety
 

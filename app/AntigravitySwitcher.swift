@@ -8,7 +8,6 @@ struct AccountsSummary: Decodable {
         let name: String
         let leftPct: Double
         let resetsAt: Double?
-        let window: String?
         let hasReset: Bool
     }
 
@@ -96,7 +95,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Menu bar icon plus mini bars for the signed-in account's two lowest quota pools.
+    /// Menu bar icon plus mini bars for the signed-in account's first two model families (Gemini, Claude).
     private func updateStatusGauge() {
         var leftFractions: [Double] = []
         if case .success(let summary) = summary, let active = summary.accounts.first(where: { $0.active }) {
@@ -164,14 +163,8 @@ final class MenuController: NSObject, NSMenuDelegate {
             return
         }
         for quota in account.quotas {
-            var detail = "\(Int(quota.leftPct.rounded()))% left"
-            if quota.hasReset {
-                detail += " · reset since last check"
-            } else if let resetsAt = quota.resetsAt {
-                detail += " · resets \(Self.resetFormatter.string(from: Date(timeIntervalSince1970: resetsAt)))"
-            }
-            let title = quota.window.map { "\(quota.name) (\($0))" } ?? quota.name
-            menu.addItem(QuotaBarView.menuItem(title: title, leftFraction: quota.leftPct / 100, detail: detail))
+            let detail = QuotaText.detail(leftPct: quota.leftPct, resetsAt: quota.resetsAt, hasReset: quota.hasReset)
+            menu.addItem(QuotaBarView.menuItem(title: "\(quota.name) models", leftFraction: quota.leftPct / 100, detail: detail))
         }
         if !account.active, let fetchedAt = account.quotasFetchedAt {
             let age = RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: fetchedAt), relativeTo: Date())
@@ -179,11 +172,6 @@ final class MenuController: NSObject, NSMenuDelegate {
         }
     }
 
-    private static let resetFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE HH:mm"
-        return formatter
-    }()
 
     // MARK: - Actions
 
